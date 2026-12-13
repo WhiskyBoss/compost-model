@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>堆肥 C:N 與溫度模型 Compost Model</title>
+<style>
+:root{--bg:#f4f1e8;--card:#fffdf6;--ink:#2b2a22;--mut:#6d6a5c;--acc:#5c7a2e;--acc2:#b06a28;--line:#ddd6c2;--bad:#b03a2e;--good:#3e7d32}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC","PingFang TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{background:linear-gradient(135deg,#42581f,#7a9a3d);color:#fff;padding:22px 16px}
+header h1{margin:0 0 4px;font-size:1.5rem}
+header p{margin:0;opacity:.92;font-size:.92rem;max-width:860px}
+main{max-width:980px;margin:0 auto;padding:14px 12px 30px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.card h2{margin:0 0 10px;font-size:1.12rem}
+.card h3{margin:14px 0 6px;font-size:1rem}
+.note{color:var(--mut);font-size:.86rem}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{font:inherit;border:1px solid var(--acc);background:#fff;color:var(--acc);border-radius:999px;padding:6px 14px;cursor:pointer}
+button:hover,button.on{background:var(--acc);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:.92rem}
+th,td{padding:6px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--mut);font-weight:600;font-size:.84rem}
+td.num,th.num{text-align:right}
+input[type=number]{width:76px;font:inherit;padding:5px 7px;border:1px solid var(--line);border-radius:8px;background:#fff}
+input[type=range]{width:100%}
+select{font:inherit;padding:6px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat{background:#f7f3e4;border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.stat .v{font-size:1.35rem;font-weight:700}
+.stat .k{color:var(--mut);font-size:.82rem}
+.tag{display:inline-block;padding:1px 9px;border-radius:999px;font-size:.8rem;border:1px solid var(--line)}
+.tag.good{color:var(--good);border-color:var(--good)}
+.tag.warn{color:var(--acc2);border-color:var(--acc2)}
+.tag.bad{color:var(--bad);border-color:var(--bad)}
+.meter{height:12px;background:#e9e3cf;border-radius:999px;position:relative;overflow:hidden;margin:4px 0 2px}
+.meter .fill{height:100%;background:linear-gradient(90deg,#8aa653,#5c7a2e)}
+.meter .zone{position:absolute;top:0;bottom:0;background:rgba(62,125,50,.25);border-left:1px dashed var(--good);border-right:1px dashed var(--good)}
+.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.controls label{display:block;font-size:.9rem}
+.controls .val{font-weight:700;color:var(--acc)}
+canvas{width:100%;height:auto;display:block;background:#fffef9;border:1px solid var(--line);border-radius:10px}
+ul.advice{margin:6px 0;padding-left:20px}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:.84rem;color:var(--mut)}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+footer{max-width:980px;margin:0 auto;padding:0 12px 34px;color:var(--mut);font-size:.84rem}
+@media(max-width:560px){th.hide,td.hide{display:none}input[type=number]{width:64px}}
+</style>
+</head>
+<body>
+<header>
+<h1>🌱 堆肥 C:N 與溫度模型</h1>
+<p>混合廚餘、落葉、木屑等材料，計算整堆的碳氮比（C:N）與含水率，並模擬未來數週的溫度曲線：中溫期 → 高溫期（嗜熱）→ 降溫熟成期。所有材料數值皆為<strong>典型值</strong>，實際值隨來源差異很大。</p>
+</header>
+<main>
+<section class="card">
+<h2>1. 配方（濕重 kg）</h2>
+<div class="row" id="presets" role="group" aria-label="預設配方"></div>
+<div style="overflow-x:auto">
+<table>
+<thead><tr><th>材料</th><th class="num">C:N（典型值）</th><th class="num hide">含水率（典型值）</th><th class="num hide">乾重含碳</th><th class="num">加入量 kg</th></tr></thead>
+<tbody id="ingBody"></tbody>
+</table>
+</div>
+<p class="note">計算方式：每種材料先扣含水率得乾重，乾重 × 含碳率 = 碳量，碳量 ÷ C:N = 氮量；整堆 C:N = 總碳 ÷ 總氮（不是把各 C:N 直接平均）。含碳率為乾重基礎的典型值。</p>
+<div class="stats" id="blendStats"></div>
+<h3>C:N 位置（綠色帶 = 理想 25–35）</h3>
+<div class="meter"><div class="zone" id="cnZone"></div><div class="fill" id="cnFill"></div></div>
+<div class="note" id="cnNote"></div>
+<h3>含水率位置（綠色帶 = 理想 40–60%）</h3>
+<div class="meter"><div class="zone" style="left:40%;width:20%"></div><div class="fill" id="moistFill"></div></div>
+<div class="note" id="moistNote"></div>
+</section>
+
+<section class="card">
+<h2>2. 堆體條件與翻堆</h2>
+<div class="controls">
+<label>堆體體積 <span class="val" id="volVal"></span><br>
+<input type="range" id="vol" min="20" max="1500" step="10" value="400">
+<span class="note">小堆散熱快、難升溫；約 1 m³（1000 L）以上較能保溫。</span></label>
+<label>環境溫度 <span class="val" id="ambVal"></span><br>
+<input type="range" id="amb" min="0" max="35" step="1" value="25"></label>
+<label>被動通氣（孔隙／通氣管）<br>
+<select id="aer">
+<option value="0">幾乎無（壓實、無孔隙）</option>
+<option value="0.25">低</option>
+<option value="0.5" selected>中（一般堆肥箱）</option>
+<option value="0.8">高（粗材料多、有通氣管）</option>
+</select></label>
+<label>翻堆間隔<br>
+<select id="turn">
+<option value="0">不翻堆</option>
+<option value="3">每 3 天</option>
+<option value="7" selected>每 7 天</option>
+<option value="14">每 14 天</option>
+<option value="30">每 30 天</option>
+</select>
+<span class="note">翻堆補充氧氣，但當下會降溫並散失水分。</span></label>
+<label>模擬長度<br>
+<select id="weeks">
+<option value="6">6 週</option>
+<option value="12" selected>12 週</option>
+<option value="20">20 週</option>
+</select></label>
+</div>
+</section>
+
+<section class="card">
+<h2>3. 溫度模擬</h2>
+<canvas id="chart" width="920" height="360" aria-label="堆肥溫度曲線圖"></canvas>
+<div class="legend">
+<span><span class="sw" style="background:#cfe0b8"></span>中溫期 &lt;45°C</span>
+<span><span class="sw" style="background:#f3d9a4"></span>高溫期 45–65°C</span>
+<span><span class="sw" style="background:#f2b8a0"></span>過熱 &gt;65°C</span>
+<span>┊ 翻堆日</span>
+<span>– – 環境溫度</span>
+</div>
+<div class="stats" id="simStats" style="margin-top:12px"></div>
+<h3>判讀與建議</h3>
+<ul class="advice" id="advice"></ul>
+<p class="note">模型說明：以每日（4 個子步）積分簡化的微生物活性模型——活性由 C:N 適宜度、含水率、氧氣（翻堆與被動通氣補充、分解消耗）、溫度回饋（升溫加速、&gt;約 59°C 起抑制）與可分解基質存量共同決定；產熱與堆體散熱（體積越大散熱越慢）決定溫度。水分隨溫度緩慢蒸散、翻堆時略降。這是教學用的量級估計，不是實驗室或田間的精確預測。</p>
+</section>
+</main>
+<footer>
+<p><strong>免責聲明：</strong>本頁為非營利教育用途的估算工具。材料 C:N、含水率與含碳率皆為文獻常見的典型值，實際材料（尤其廚餘、糞肥）差異可達數倍；溫度曲線為簡化模型，實際堆溫受材料粒徑、壓實程度、降雨、遮蔭與量測位置影響很大。溫度達 55°C 以上並維持數日有助於降低病原與雜草種子，但本工具不能保證衛生安全；含肉類、油脂或寵物糞便的堆肥請另行查閱當地衛生指引。請以實際溫度計量測與氣味、質地判斷熟成。</p>
+</footer>
+<script>
+'use strict';
+/* 材料典型值：cn=C:N 比，moisture=含水率 %（濕重基礎），carbon=乾重含碳率 % */
+var INGREDIENTS=[
+ {id:'food',   name:'廚餘（蔬果為主）', cn:15,  moisture:80, carbon:48, kind:'綠'},
+ {id:'fruit',  name:'果皮',             cn:35,  moisture:85, carbon:45, kind:'綠'},
+ {id:'grass',  name:'新鮮草屑',         cn:20,  moisture:80, carbon:45, kind:'綠'},
+ {id:'coffee', name:'咖啡渣（濕）',     cn:20,  moisture:60, carbon:50, kind:'綠'},
+ {id:'tea',    name:'茶葉渣',           cn:25,  moisture:70, carbon:48, kind:'綠'},
+ {id:'chicken',name:'雞糞',             cn:10,  moisture:70, carbon:38, kind:'綠'},
+ {id:'cow',    name:'牛糞',             cn:20,  moisture:80, carbon:40, kind:'綠'},
+ {id:'leaves', name:'落葉（乾）',       cn:60,  moisture:35, carbon:48, kind:'褐'},
+ {id:'straw',  name:'稻草',             cn:80,  moisture:12, carbon:45, kind:'褐'},
+ {id:'chips',  name:'樹枝碎片／木片',   cn:150, moisture:40, carbon:50, kind:'褐'},
+ {id:'paper',  name:'報紙',             cn:170, moisture:8,  carbon:44, kind:'褐'},
+ {id:'card',   name:'紙板（撕碎）',     cn:350, moisture:8,  carbon:44, kind:'褐'},
+ {id:'sawdust',name:'木屑',             cn:400, moisture:25, carbon:50, kind:'褐'}
+];
+var PRESETS={
+ '理想配方':{food:20,leaves:25,grass:15,card:2,coffee:5},
+ '廚餘過多':{food:40,leaves:5},
+ '木屑過多':{sawdust:25,food:5},
+ '落葉堆':{leaves:50,grass:10},
+ '咖啡渣＋紙板':{coffee:15,card:10,leaves:10}
+};
+function ingById(id){for(var i=0;i<INGREDIENTS.length;i++)if(INGREDIENTS[i].id===id)return INGREDIENTS[i];return null;}
+/* mix: {id: kg濕重} -> 整堆性質 */
+function blend(mix){
+ var wet=0,dry=0,water=0,carbon=0,nitrogen=0,green=0,brown=0,rows=[];
+ INGREDIENTS.forEach(function(g){
+  var kg=Math.max(0,Number(mix&&mix[g.id])||0);
+  var d=kg*(1-g.moisture/100), c=d*g.carbon/100, n=c/g.cn;
+  wet+=kg;dry+=d;water+=kg-d;carbon+=c;nitrogen+=n;
+  if(g.kind==='綠')green+=kg;else brown+=kg;
+  rows.push({id:g.id,kg:kg,dry:d,carbon:c,nitrogen:n});
+ });
+ return {wet:wet,dry:dry,water:water,carbon:carbon,nitrogen:nitrogen,
+  cn:nitrogen>0?carbon/nitrogen:null,
+  moisture:wet>0?water/wet*100:null,green:green,brown:brown,rows:rows};
+}
+function cnFactor(cn){
+ if(!(cn>0))return 0;
+ var x=Math.log(cn/30), s=x<0?1.05:0.78; /* 氮過多（低C:N）懲罰較緩，碳過多較陡 */
+ return Math.exp(-x*x/(2*s*s));
+}
+var MOIST_PTS=[[0,0.03],[20,0.18],[30,0.45],[40,0.8],[50,1],[60,1],[70,0.55],[80,0.28],[90,0.12],[100,0.08]];
+function moistureFactor(m){
+ if(m==null||!isFinite(m))return 0;
+ for(var i=1;i<MOIST_PTS.length;i++){
+  if(m<=MOIST_PTS[i][0]){var a=MOIST_PTS[i-1],b=MOIST_PTS[i];
+   return a[1]+(b[1]-a[1])*(m-a[0])/(b[0]-a[0]);}
+ }
+ return 0.08;
+}
+function tempFactor(t){
+ var f=Math.min(2.4,Math.max(0.15,Math.pow(2,(t-40)/14)));
+ if(t>59)f*=Math.exp(-Math.pow((t-59)/9,2)); /* 過熱抑制微生物 */
+ return f;
+}
+/* 溫度模擬。opts:{cn,moisture,volumeL,ambient,aeration(0-1),turningDays(0=不翻),days} */
+function simulate(opts){
+ opts=opts||{};
+ var cn=opts.cn>0?opts.cn:30;
+ var m=opts.moisture!=null?opts.moisture:55;
+ var vol=Math.max(5,opts.volumeL||400);
+ var amb=opts.ambient!=null?opts.ambient:25;
+ var aer=Math.min(1,Math.max(0,opts.aeration!=null?opts.aeration:0.5));
+ var turn=opts.turningDays!=null?opts.turningDays:7;
+ var days=Math.max(1,Math.round(opts.days||84));
+ var retention=vol/(vol+120);            /* 保溫能力：體積越大越接近 1 */
+ var loss=0.32*(1-retention)+0.065;      /* 散熱係數 /天 */
+ var T=amb,S=1,o2=1,series=[],peak=-Infinity,peakDay=0,hot55=0,hot45=0,turnDays=[];
+ for(var d=0;d<=days;d++){
+  series.push({day:d,temp:T,substrate:S,oxygen:o2,moisture:m});
+  if(T>peak){peak=T;peakDay=d;}
+  if(T>=55)hot55++; if(T>=45)hot45++;
+  for(var k=0;k<4;k++){
+   var dt=0.25;
+   var act=0.055*S*cnFactor(cn)*moistureFactor(m)*(0.15+0.85*o2)*tempFactor(T);
+   T+=(act*320*retention-(T-amb)*loss)*dt;
+   S=Math.max(0,S-act*dt);
+   o2=Math.min(1,Math.max(0.03,o2-act*9*dt+aer*0.45*(1-o2)*dt));
+   m=Math.max(12,m-(0.04+Math.max(0,T-amb)*0.008)*dt);
+  }
+  if(turn>0&&d>0&&d%turn===0&&d<days){
+   T=Math.max(amb,T-3.5);o2=1;m=Math.max(12,m-0.6);turnDays.push(d);
+  }
+ }
+ var sim={series:series,peak:peak,peakDay:peakDay,hot55:hot55,hot45:hot45,
+  ambient:amb,days:days,turnDays:turnDays,finalTemp:series[series.length-1].temp,
+  finalSubstrate:S,cn:cn,initialMoisture:opts.moisture!=null?opts.moisture:55};
+ sim.readiness=readiness(sim);
+ sim.phaseDays=phaseDays(sim);
+ return sim;
+}
+function phaseOf(temp,day,peakDay){
+ if(temp>=45)return '高溫期';
+ return day<=peakDay?'中溫期':'降溫熟成期';
+}
+function phaseDays(sim){
+ var c={'中溫期':0,'高溫期':0,'降溫熟成期':0};
+ sim.series.forEach(function(p){c[phaseOf(p.temp,p.day,sim.peakDay)]++;});
+ return c;
+}
+/* 熟成估計：高峰之後，溫度回落到環境+5°C 內且可分解基質剩 <35% 的第一天 */
+function readiness(sim){
+ for(var i=0;i<sim.series.length;i++){
+  var p=sim.series[i];
+  if(p.day>sim.peakDay&&p.temp<=sim.ambient+5&&p.substrate<0.35)
+   return {ready:true,day:p.day,weeks:p.day/7};
+ }
+ var last=sim.series[sim.series.length-1];
+ return {ready:false,day:null,weeks:null,substrateLeft:last.substrate,
+  note:last.substrate>=0.35?'可分解基質仍多，尚未熟成':'溫度尚未回落至接近環境溫度'};
+}
+function ratingCN(cn){
+ if(cn==null)return {label:'尚無材料',cls:'warn'};
+ if(cn>=25&&cn<=35)return {label:'理想',cls:'good'};
+ if(cn>=20&&cn<25)return {label:'略偏氮（綠料偏多）',cls:'warn'};
+ if(cn>35&&cn<=50)return {label:'略偏碳（褐料偏多）',cls:'warn'};
+ if(cn<20)return {label:'氮過多，易發臭、氨揮發',cls:'bad'};
+ return {label:'碳過多，分解緩慢',cls:'bad'};
+}
+function ratingMoisture(m){
+ if(m==null)return {label:'尚無材料',cls:'warn'};
+ if(m>=40&&m<=60)return {label:'理想（擰乾海綿感）',cls:'good'};
+ if(m>=30&&m<40)return {label:'偏乾',cls:'warn'};
+ if(m>60&&m<=70)return {label:'偏濕',cls:'warn'};
+ if(m<30)return {label:'太乾，微生物幾乎停工',cls:'bad'};
+ return {label:'太濕，孔隙被水填滿易缺氧發臭',cls:'bad'};
+}
+function adviceFor(b,sim,opts){
+ opts=opts||{};var out=[];
+ if(!b||b.wet<=0){out.push('先加入材料（或點一個預設配方），才能計算 C:N 與溫度。');return out;}
+ if(b.cn<20)out.push('C:N 只有 '+b.cn.toFixed(0)+'，氮過多：加入落葉、撕碎紙板或稻草等褐料，並避免一次倒入大量廚餘，以免氨臭與蒼蠅。');
+ else if(b.cn>50)out.push('C:N 高達 '+b.cn.toFixed(0)+'，碳過多、氮不足：加入廚餘、草屑、咖啡渣或糞肥等綠料，否則會分解得非常慢。');
+ else if(b.cn>=25&&b.cn<=35)out.push('C:N '+b.cn.toFixed(0)+' 落在理想區間 25–35。');
+ else out.push('C:N '+b.cn.toFixed(0)+' 接近可用範圍，微調綠／褐料比例可再靠近 30。');
+ if(b.moisture<35)out.push('含水率 '+b.moisture.toFixed(0)+'% 偏乾：邊翻邊灑水，目標是擰過的海綿感（約 50%）。');
+ else if(b.moisture>65)out.push('含水率 '+b.moisture.toFixed(0)+'% 太濕：混入乾落葉／紙板吸水並增加孔隙，否則容易缺氧發臭。');
+ else out.push('含水率 '+b.moisture.toFixed(0)+'% 在適宜範圍（40–60%）。');
+ if(sim){
+  if(sim.peak<45)out.push('模擬高峰只有 '+sim.peak.toFixed(0)+'°C，未進入高溫期：常見原因是堆太小、C:N 偏離、太乾／太濕或缺氧；冷堆肥仍會分解，只是慢，且無法靠高溫降低病原與雜草種子。');
+  else if(sim.peak>68)out.push('模擬高峰 '+sim.peak.toFixed(0)+'°C 過熱（>68°C）：翻堆降溫並補水，過熱反而抑制微生物、甚至有自燃風險（大堆尤其注意）。');
+  else out.push('模擬高峰 '+sim.peak.toFixed(0)+'°C（第 '+sim.peakDay+' 天），≥55°C 共約 '+sim.hot55+' 天'+(sim.hot55>=3?'，有助於降低病原與雜草種子（仍非衛生保證）。':'，高溫維持時間偏短，衛生效果有限。'));
+  if(opts.volumeL&&opts.volumeL<120)out.push('堆體只有 '+opts.volumeL+' L，散熱快：累積到約 200 L 以上、或用保溫材質包覆，較容易升溫。');
+  if(opts.turningDays===0)out.push('不翻堆時氧氣靠被動通氣補充，中心易缺氧；每 1–2 週翻一次通常能加快熟成（本模型可切換比較）。');
+  if(sim.readiness.ready)out.push('估計約第 '+sim.readiness.day+' 天（'+sim.readiness.weeks.toFixed(1)+' 週）可熟成：溫度回落接近環境溫度、基質大多分解。實際請以「不再升溫、無臭、呈深褐色鬆散狀」確認。');
+  else out.push('在模擬期間內尚未熟成（'+sim.readiness.note+'）；延長模擬週數或調整配方／翻堆再看。');
+ }
+ return out;
+}
+
+/* ---------- UI ---------- */
+var state={mix:{},blend:null,sim:null,opts:{}};
+function $(id){return document.getElementById(id);}
+function fmt(x,n){return x==null||!isFinite(x)?'—':Number(x).toFixed(n==null?0:n);}
+function buildUI(){
+ var tb=$('ingBody');
+ INGREDIENTS.forEach(function(g){
+  var tr=document.createElement('tr');
+  tr.innerHTML='<td>'+g.name+' <span class="tag">'+g.kind+'料</span></td>'+
+   '<td class="num">'+g.cn+' : 1</td><td class="num hide">'+g.moisture+'%</td>'+
+   '<td class="num hide">'+g.carbon+'%</td>'+
+   '<td class="num"><input type="number" min="0" step="1" value="0" data-id="'+g.id+'" aria-label="'+g.name+' 公斤"></td>';
+  tb.appendChild(tr);
+ });
+ tb.addEventListener('input',function(e){
+  if(e.target.dataset&&e.target.dataset.id){state.mix[e.target.dataset.id]=Math.max(0,Number(e.target.value)||0);update();}
+ });
+ var pr=$('presets');
+ Object.keys(PRESETS).forEach(function(name){
+  var btn=document.createElement('button');btn.type='button';btn.textContent=name;
+  btn.addEventListener('click',function(){applyPreset(name);});
+  pr.appendChild(btn);
+ });
+ ['vol','amb','aer','turn','weeks'].forEach(function(id){
+  $(id).addEventListener('input',update);$(id).addEventListener('change',update);
+ });
+}
+function applyPreset(name){
+ state.mix={};
+ INGREDIENTS.forEach(function(g){state.mix[g.id]=0;});
+ var p=PRESETS[name]||{};
+ Object.keys(p).forEach(function(id){state.mix[id]=p[id];});
+ document.querySelectorAll('#ingBody input').forEach(function(inp){
+  inp.value=state.mix[inp.dataset.id]||0;
+ });
+ update();
+}
+function readOpts(b){
+ return {cn:b.cn,moisture:b.moisture,volumeL:Number($('vol').value),
+  ambient:Number($('amb').value),aeration:Number($('aer').value),
+  turningDays:Number($('turn').value),days:Number($('weeks').value)*7};
+}
+function update(){
+ var b=blend(state.mix);state.blend=b;
+ var opts=readOpts(b);state.opts=opts;
+ $('volVal').textContent=opts.volumeL+' L';
+ $('ambVal').textContent=opts.ambient+'°C';
+ var rc=ratingCN(b.cn),rm=ratingMoisture(b.moisture);
+ $('blendStats').innerHTML=
+  stat('總濕重',fmt(b.wet,1)+' kg')+stat('乾重',fmt(b.dry,1)+' kg')+
+  stat('總碳 / 總氮',fmt(b.carbon,2)+' / '+fmt(b.nitrogen,3)+' kg')+
+  stat('整堆 C:N',(b.cn?fmt(b.cn,1)+' : 1':'—')+' <span class="tag '+rc.cls+'">'+rc.label+'</span>')+
+  stat('含水率',(b.moisture!=null?fmt(b.moisture,0)+'%':'—')+' <span class="tag '+rm.cls+'">'+rm.label+'</span>')+
+  stat('綠料 : 褐料（濕重）',fmt(b.green,0)+' : '+fmt(b.brown,0)+' kg');
+ /* C:N meter on log scale 5..120 */
+ var lo=Math.log(5),hi=Math.log(120);
+ var pct=function(v){return Math.min(100,Math.max(0,(Math.log(v)-lo)/(hi-lo)*100));};
+ $('cnZone').style.left=pct(25)+'%';$('cnZone').style.width=(pct(35)-pct(25))+'%';
+ $('cnFill').style.width=(b.cn?pct(b.cn):0)+'%';
+ $('cnNote').textContent=b.cn?('目前 C:N '+fmt(b.cn,1)+'（對數刻度 5–120）'):'尚未加入材料';
+ $('moistFill').style.width=(b.moisture!=null?Math.min(100,b.moisture):0)+'%';
+ $('moistNote').textContent=b.moisture!=null?('目前含水率 '+fmt(b.moisture,0)+'%'):'';
+ var sim=b.wet>0?simulate(opts):null;state.sim=sim;
+ if(sim){
+  $('simStats').innerHTML=
+   stat('高峰溫度',fmt(sim.peak,1)+'°C')+stat('高峰日','第 '+sim.peakDay+' 天')+
+   stat('≥45°C 天數',sim.hot45+' 天')+stat('≥55°C 天數',sim.hot55+' 天')+
+   stat('期末溫度',fmt(sim.finalTemp,1)+'°C')+
+   stat('基質已分解',fmt((1-sim.finalSubstrate)*100,0)+'%')+
+   stat('估計熟成',sim.readiness.ready?('約第 '+sim.readiness.day+' 天（'+fmt(sim.readiness.weeks,1)+' 週）'):'期間內未熟成');
+ }else $('simStats').innerHTML=stat('溫度模擬','加入材料後顯示');
+ $('advice').innerHTML=adviceFor(b,sim,opts).map(function(s){return '<li>'+s+'</li>';}).join('');
+ drawChart(sim);
+}
+function stat(k,v){return '<div class="stat"><div class="k">'+k+'</div><div class="v" style="font-size:1.08rem">'+v+'</div></div>';}
+function drawChart(sim){
+ var cv=$('chart');if(!cv||!cv.getContext)return;
+ var ctx=null;try{ctx=cv.getContext('2d');}catch(e){ctx=null;}
+ if(!ctx)return; /* jsdom / 無 canvas 時略過繪圖 */
+ var W=cv.width,H=cv.height,padL=44,padR=12,padT=14,padB=34;
+ ctx.clearRect(0,0,W,H);
+ var maxT=80,days=sim?sim.days:84;
+ var X=function(d){return padL+(W-padL-padR)*d/days;};
+ var Y=function(t){return padT+(H-padT-padB)*(1-t/maxT);};
+ /* phase bands */
+ ctx.fillStyle='#eef3df';ctx.fillRect(padL,Y(45),W-padL-padR,Y(0)-Y(45));
+ ctx.fillStyle='#f8ecd2';ctx.fillRect(padL,Y(65),W-padL-padR,Y(45)-Y(65));
+ ctx.fillStyle='#f7e0d4';ctx.fillRect(padL,Y(80),W-padL-padR,Y(65)-Y(80));
+ ctx.fillStyle='#6d6a5c';ctx.font='12px system-ui';
+ [0,20,40,55,65,80].forEach(function(t){
+  ctx.fillText(t+'°',8,Y(t)+4);
+  ctx.strokeStyle='rgba(0,0,0,.08)';ctx.beginPath();ctx.moveTo(padL,Y(t));ctx.lineTo(W-padR,Y(t));ctx.stroke();
+ });
+ for(var wk=0;wk*7<=days;wk++){
+  ctx.fillText('週'+wk,X(wk*7)-8,H-12);
+ }
+ if(!sim){ctx.fillStyle='#6d6a5c';ctx.fillText('加入材料後顯示溫度曲線',padL+20,padT+24);return;}
+ /* ambient dashed */
+ ctx.strokeStyle='#8a94a6';ctx.setLineDash([5,4]);ctx.beginPath();
+ ctx.moveTo(padL,Y(sim.ambient));ctx.lineTo(W-padR,Y(sim.ambient));ctx.stroke();ctx.setLineDash([]);
+ /* turning marks */
+ ctx.strokeStyle='rgba(176,106,40,.45)';
+ sim.turnDays.forEach(function(d){ctx.beginPath();ctx.moveTo(X(d),padT);ctx.lineTo(X(d),H-padB);ctx.stroke();});
+ /* curve */
+ ctx.strokeStyle='#b06a28';ctx.lineWidth=2.5;ctx.beginPath();
+ sim.series.forEach(function(p,i){var x=X(p.day),y=Y(Math.min(maxT,p.temp));
+  if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
+ ctx.stroke();ctx.lineWidth=1;
+ /* peak marker */
+ ctx.fillStyle='#b03a2e';ctx.beginPath();
+ ctx.arc(X(sim.peakDay),Y(Math.min(maxT,sim.peak)),4,0,Math.PI*2);ctx.fill();
+ ctx.fillText('高峰 '+sim.peak.toFixed(0)+'°C（第'+sim.peakDay+'天）',
+  Math.min(W-170,X(sim.peakDay)+8),Math.max(padT+12,Y(Math.min(maxT,sim.peak))-8));
+}
+buildUI();
+applyPreset('理想配方');
+window.__app={INGREDIENTS:INGREDIENTS,PRESETS:PRESETS,blend:blend,cnFactor:cnFactor,
+ moistureFactor:moistureFactor,tempFactor:tempFactor,simulate:simulate,readiness:readiness,
+ phaseOf:phaseOf,phaseDays:phaseDays,ratingCN:ratingCN,ratingMoisture:ratingMoisture,
+ adviceFor:adviceFor,applyPreset:applyPreset,state:state};
+</script>
+</body>
+</html>
